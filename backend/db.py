@@ -82,6 +82,7 @@ def init_db() -> None:
                 allergens_json TEXT NOT NULL DEFAULT '[]',
                 city TEXT NOT NULL DEFAULT 'Bengaluru',
                 budget REAL NOT NULL DEFAULT 500,
+                address TEXT NOT NULL DEFAULT '',
                 lat REAL,
                 lng REAL,
                 is_eval INTEGER NOT NULL DEFAULT 0,
@@ -176,6 +177,10 @@ def init_db() -> None:
             _seed_restaurants(conn)
         if dish_count == 0:
             _seed_dishes(conn)
+
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "address" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN address TEXT NOT NULL DEFAULT ''")
 
 
 def _seed_restaurants(conn: sqlite3.Connection) -> None:

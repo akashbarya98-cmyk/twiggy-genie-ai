@@ -77,19 +77,53 @@ def validate_diet(
     return False, f"Unsupported user diet '{user_diet}'"
 
 
+ALLERGEN_FAMILIES: dict[str, set[str]] = {
+    "peanut": {"peanut", "peanuts", "groundnut", "groundnuts"},
+    "shellfish": {"shellfish", "prawn", "prawns", "shrimp", "crab", "lobster"},
+    "dairy": {"dairy", "milk", "paneer", "cheese", "butter", "ghee", "cream"},
+    "tree_nut": {"nut", "nuts", "tree nut", "tree_nut", "almond", "almonds", "cashew", "cashews", "walnut", "walnuts", "pistachio", "pistachios"},
+    "gluten": {"gluten", "wheat"},
+    "soy": {"soy", "soya"},
+    "egg": {"egg", "eggs"},
+}
+
+
+def _expand_allergen_terms(user_allergens: Iterable[str]) -> set[str]:
+    terms: set[str] = set()
+    for raw in user_allergens or []:
+        ua = (raw or "").strip().lower()
+        if not ua:
+            continue
+        terms.add(ua)
+        for family_terms in ALLERGEN_FAMILIES.values():
+            if any(ua == ft or ua in ft or ft in ua for ft in family_terms):
+                terms.update(family_terms)
+    return terms
+
+
 def validate_allergens(
     user_allergens: Iterable[str],
     dish_allergens: Iterable[str],
+    dish_name: str = "",
 ) -> Tuple[bool, Optional[str]]:
-    """Block any dish whose allergens overlap (exact or substring, case-insensitive) with user allergens."""
-    u_list = [a.strip().lower() for a in (user_allergens or []) if a and a.strip()]
-    d_list = [a.strip().lower() for a in (dish_allergens or []) if a and a.strip()]
+    """Block any dish whose allergens or name/ingredients match user allergens (exact, substring, or synonym family)."""
+    expanded_user = _expand_allergen_terms(user_allergens)
+    if not expanded_user:
+        return True, None
 
+    d_list = [a.strip().lower() for a in (dish_allergens or []) if a and a.strip()]
     matched: list[str] = []
-    for ua in u_list:
+
+    for ua in expanded_user:
         for da in d_list:
             if ua in da or da in ua:
                 matched.append(da)
+
+    if dish_name:
+        d_name_lower = dish_name.strip().lower()
+        for ua in expanded_user:
+            if re.search(rf"\b{re.escape(ua)}\b", d_name_lower):
+                matched.append(ua)
 
     if matched:
         unique_matches = sorted(set(matched))
@@ -103,6 +137,7 @@ def check_dish_safety(
     dish_veg_type: str,
     jain_friendly: bool,
     dish_allergens: Iterable[str],
+    dish_name: str = "",
 ) -> Tuple[bool, Optional[str]]:
     """Evaluate both diet and allergen guardrails for a dish."""
     reasons: list[str] = []
@@ -111,7 +146,7 @@ def check_dish_safety(
     if not diet_ok and diet_reason:
         reasons.append(diet_reason)
 
-    allergen_ok, allergen_reason = validate_allergens(user_allergens, dish_allergens)
+    allergen_ok, allergen_reason = validate_allergens(user_allergens, dish_allergens, dish_name=dish_name)
     if not allergen_ok and allergen_reason:
         reasons.append(allergen_reason)
 

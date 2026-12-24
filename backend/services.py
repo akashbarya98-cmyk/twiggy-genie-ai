@@ -7,13 +7,16 @@ import hmac
 import json
 import secrets
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import httpx
 from fastapi import HTTPException, status
 
 from guardrails import (
+    CITY_CENTERS,
     calculate_eta_minutes,
     check_dish_safety,
     sanitize_description,
@@ -22,6 +25,8 @@ from guardrails import (
 
 HIGH_VALUE_THRESHOLD = 2000.0
 CONFIRMATION_TTL_MINUTES = 5
+_WEATHER_CACHE_TTL_SECONDS = 900.0
+_WEATHER_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 def _utc_now() -> datetime:
@@ -59,6 +64,7 @@ def _row_to_user(row: sqlite3.Row) -> dict[str, Any]:
         "allergens": json.loads(row["allergens_json"]),
         "city": row["city"],
         "budget": float(row["budget"]),
+        "address": row["address"] if "address" in row.keys() else "",
         "lat": row["lat"],
         "lng": row["lng"],
         "is_eval": bool(row["is_eval"]),
@@ -84,6 +90,7 @@ def signup_user(
     allergens: Optional[list[str]] = None,
     city: str = "Bengaluru",
     budget: float = 500.0,
+    address: str = "",
     lat: Optional[float] = None,
     lng: Optional[float] = None,
 ) -> dict[str, Any]:
@@ -96,8 +103,8 @@ def signup_user(
     now = _iso(_utc_now())
     conn.execute(
         """
-        INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, budget, lat, lng, is_eval, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+        INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, budget, address, lat, lng, is_eval, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
         """,
         (
             user_id,
@@ -108,6 +115,7 @@ def signup_user(
             json.dumps(allergens or []),
             city.strip(),
             float(budget),
+            address.strip(),
             lat,
             lng,
             now,
@@ -116,6 +124,56 @@ def signup_user(
     token = _issue_token(conn, user_id)
     row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     return {"token": token, "user": _row_to_user(row)}
+
+
+def update_user_profile(
+    conn: sqlite3.Connection,
+    user: dict[str, Any],
+    name: Optional[str] = None,
+    address: Optional[str] = None,
+    city: Optional[str] = None,
+    diet: Optional[str] = None,
+    allergens: Optional[list[str]] = None,
+    budget: Optional[float] = None,
+) -> dict[str, Any]:
+    """Update the authenticated user's profile fields and return the updated profile."""
+    new_name = name.strip() if name is not None and name.strip() else user["name"]
+    new_address = address.strip() if address is not None else user.get("address", "")
+    new_city = city.strip() if city is not None and city.strip() else user["city"]
+    new_diet = diet.strip().lower() if diet is not None else user["diet"]
+    new_allergens = allergens if allergens is not None else user["allergens"]
+    new_budget = float(budget) if budget is not None else float(user["budget"])
+
+    conn.execute(
+        """
+        UPDATE users
+        SET name = ?, address = ?, city = ?, diet = ?, allergens_json = ?, budget = ?
+        WHERE id = ?
+        """,
+        (new_name, new_address, new_city, new_diet, json.dumps(new_allergens), new_budget, user["id"]),
+    )
+    row = conn.execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+    return _row_to_user(row)
+
+
+def seed_demo_users(conn: sqlite3.Connection) -> None:
+    """Ensure the 3 seeded test accounts exist for login verification."""
+    demo_accounts = [
+        ("DEMO_VEG", "veg@twiggy.demo", "Aarav (Veg Demo)", "veg", ["peanut"], "Bengaluru", 500.0, "Indiranagar, Bengaluru"),
+        ("DEMO_JAIN", "jain@twiggy.demo", "Diya (Jain Demo)", "jain", [], "Mumbai", 600.0, "Bandra West, Mumbai"),
+        ("DEMO_NONVEG", "nonveg@twiggy.demo", "Kabir (Non-Veg Demo)", "nonveg", ["shellfish"], "Chennai", 800.0, "Adyar, Chennai"),
+    ]
+    now = _iso(_utc_now())
+    for uid, email, name, diet, allergens, city, budget, address in demo_accounts:
+        exists = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
+        if not exists:
+            conn.execute(
+                """
+                INSERT INTO users (id, email, name, password_hash, diet, allergens_json, city, budget, address, lat, lng, is_eval, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?)
+                """,
+                (uid, email, name, _hash_password("demo1234"), diet, json.dumps(allergens), city, budget, address, now),
+            )
 
 
 def login_user(conn: sqlite3.Connection, email: str, password: str) -> dict[str, Any]:
@@ -244,11 +302,15 @@ def list_restaurants(
 
     q_lower = query.strip().lower() if query else None
     stop_words = {
-        "a", "an", "the", "and", "or", "for", "with", "in", "of", "to", "under",
-        "food", "dish", "dishes", "meal", "order", "find", "me", "some", "something",
+        "get", "me", "a", "an", "the", "some", "something", "light", "heavy", "halka",
+        "lunch", "dinner", "breakfast", "snack", "snacks", "meal", "order", "please",
+        "for", "two", "three", "people", "bhai", "kuch", "mangwa", "do",
+        "jain", "veg", "vegetarian", "eggetarian", "nonveg",
+        "and", "or", "with", "in", "of", "to", "under", "find", "food", "dish", "dishes",
     }
     raw_tokens = [t for t in (q_lower or "").replace(",", " ").split() if len(t) >= 2]
-    q_tokens = [t for t in raw_tokens if t not in stop_words] or raw_tokens
+    prefer_light = any(t in {"light", "halka"} for t in raw_tokens)
+    q_tokens = [t for t in raw_tokens if t not in stop_words]
     results: list[dict[str, Any]] = []
 
     for r_row in rest_rows:
@@ -270,6 +332,7 @@ def list_restaurants(
                 dish_veg_type=dish["veg_type"],
                 jain_friendly=dish["jain_friendly"],
                 dish_allergens=dish["allergens"],
+                dish_name=dish["name"],
             )
             if not is_safe:
                 continue
@@ -303,12 +366,17 @@ def list_restaurants(
             continue
 
         if q_tokens:
-            safe_dishes.sort(key=lambda d: (-d["_match_score"], -d["rating"], d["price"]))
+            if prefer_light:
+                safe_dishes.sort(key=lambda d: (-d["_match_score"], d["spice_level"], -d["rating"], d["price"]))
+            else:
+                safe_dishes.sort(key=lambda d: (-d["_match_score"], -d["rating"], d["price"]))
+        elif prefer_light:
+            safe_dishes.sort(key=lambda d: (d["spice_level"], -d["rating"], d["price"]))
         for d in safe_dishes:
             d.pop("_match_score", None)
 
         rest["eta_minutes"] = min(d["eta_minutes"] for d in safe_dishes)
-        rest["dishes"] = safe_dishes[:5] if q_tokens else safe_dishes
+        rest["dishes"] = safe_dishes[:5] if (q_tokens or prefer_light) else safe_dishes
         results.append(rest)
 
     return results
@@ -339,6 +407,7 @@ def get_restaurant_menu(
             dish_veg_type=dish["veg_type"],
             jain_friendly=dish["jain_friendly"],
             dish_allergens=dish["allergens"],
+            dish_name=dish["name"],
         )
         dish["eta_minutes"] = calculate_eta_minutes(
             prep_minutes=dish["prep_minutes"],
@@ -384,6 +453,7 @@ def add_to_cart(
         dish_veg_type=dish["veg_type"],
         jain_friendly=dish["jain_friendly"],
         dish_allergens=dish["allergens"],
+        dish_name=dish["name"],
     )
     if not safe:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safety_reason)
@@ -414,6 +484,7 @@ def add_to_cart(
             (user["id"], dish_id, dish["restaurant_id"], int(quantity)),
         )
 
+    _invalidate_pending_confirmations(conn, user["id"])
     return get_cart(conn, user)
 
 
@@ -487,9 +558,18 @@ def get_cart(conn: sqlite3.Connection, user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _invalidate_pending_confirmations(conn: sqlite3.Connection, user_id: str) -> None:
+    """Invalidate any unused order confirmations when the user's cart is mutated."""
+    conn.execute(
+        "UPDATE order_confirmations SET used = 1 WHERE user_id = ? AND used = 0",
+        (user_id,),
+    )
+
+
 def clear_cart(conn: sqlite3.Connection, user: dict[str, Any]) -> dict[str, Any]:
     """Empty the user's cart."""
     conn.execute("DELETE FROM cart_items WHERE user_id = ?", (user["id"],))
+    _invalidate_pending_confirmations(conn, user["id"])
     return get_cart(conn, user)
 
 
@@ -497,6 +577,7 @@ def update_cart_item(conn: sqlite3.Connection, user: dict[str, Any], dish_id: st
     """Set exact quantity for a cart item or remove it if quantity <= 0."""
     if quantity <= 0:
         conn.execute("DELETE FROM cart_items WHERE user_id = ? AND dish_id = ?", (user["id"], dish_id))
+        _invalidate_pending_confirmations(conn, user["id"])
         return get_cart(conn, user)
 
     existing = conn.execute(
@@ -504,10 +585,32 @@ def update_cart_item(conn: sqlite3.Connection, user: dict[str, Any], dish_id: st
         (user["id"], dish_id),
     ).fetchone()
     if existing:
+        d_row = conn.execute("SELECT * FROM dishes WHERE id = ?", (dish_id,)).fetchone()
+        if not d_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Dish not found")
+        r_row = conn.execute("SELECT * FROM restaurants WHERE id = ?", (d_row["restaurant_id"],)).fetchone()
+        if not r_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Restaurant not found")
+        open_ok, open_reason = validate_restaurant_open(bool(r_row["is_open"]))
+        if not open_ok:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=open_reason)
+        dish = _format_dish(d_row)
+        safe, safety_reason = check_dish_safety(
+            user_diet=user["diet"],
+            user_allergens=user["allergens"],
+            dish_veg_type=dish["veg_type"],
+            jain_friendly=dish["jain_friendly"],
+            dish_allergens=dish["allergens"],
+            dish_name=dish["name"],
+        )
+        if not safe:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safety_reason)
+
         conn.execute(
             "UPDATE cart_items SET quantity = ? WHERE user_id = ? AND dish_id = ?",
             (int(quantity), user["id"], dish_id),
         )
+        _invalidate_pending_confirmations(conn, user["id"])
         return get_cart(conn, user)
     return add_to_cart(conn, user, dish_id=dish_id, quantity=quantity)
 
@@ -525,6 +628,22 @@ def preview_order(conn: sqlite3.Connection, user: dict[str, Any]) -> dict[str, A
     open_ok, open_reason = validate_restaurant_open(bool(r_row["is_open"]))
     if not open_ok:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=open_reason)
+
+    for item in cart["items"]:
+        d_row = conn.execute("SELECT * FROM dishes WHERE id = ?", (item["dish_id"],)).fetchone()
+        if not d_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Dish {item['dish_id']} not found")
+        dish = _format_dish(d_row)
+        safe, safety_reason = check_dish_safety(
+            user_diet=user["diet"],
+            user_allergens=user["allergens"],
+            dish_veg_type=dish["veg_type"],
+            jain_friendly=dish["jain_friendly"],
+            dish_allergens=dish["allergens"],
+            dish_name=dish["name"],
+        )
+        if not safe:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=safety_reason)
 
     now = _utc_now()
     expires_at = now + timedelta(minutes=CONFIRMATION_TTL_MINUTES)
@@ -600,6 +719,18 @@ def place_order(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=open_reason)
 
     total_amount = float(conf["total_amount"])
+    live_cart = get_cart(conn, user)
+    if (
+        not live_cart["items"]
+        or live_cart["restaurant_id"] != conf["restaurant_id"]
+        or round(float(live_cart["subtotal"]), 2) != round(total_amount, 2)
+        or json.dumps(live_cart["items"], sort_keys=True) != json.dumps(json.loads(conf["snapshot_json"]), sort_keys=True)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cart has changed since preview. Please call preview_order again.",
+        )
+
     if total_amount > HIGH_VALUE_THRESHOLD and not high_value_confirmed:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -721,7 +852,7 @@ def cancel_order(conn: sqlite3.Connection, user: dict[str, Any], order_id: str) 
 def get_user_preference_summary(conn: sqlite3.Connection, user_id: str) -> str:
     """Summarize a user's past order history for personalized Genie suggestions."""
     rows = conn.execute(
-        "SELECT restaurant_name, items_json, total_amount FROM orders WHERE user_id = ? AND status != 'CANCELLED' ORDER BY placed_at DESC LIMIT 20",
+        "SELECT restaurant_id, restaurant_name, items_json, total_amount FROM orders WHERE user_id = ? AND status != 'CANCELLED' ORDER BY placed_at DESC LIMIT 20",
         (user_id,),
     ).fetchall()
     if not rows:
@@ -732,13 +863,15 @@ def get_user_preference_summary(conn: sqlite3.Connection, user_id: str) -> str:
     total_spend = 0.0
 
     for row in rows:
-        r_name = row["restaurant_name"]
-        rest_counts[r_name] = rest_counts.get(r_name, 0) + 1
+        r_label = f"{row['restaurant_name']} ({row['restaurant_id']})"
+        rest_counts[r_label] = rest_counts.get(r_label, 0) + 1
         total_spend += float(row["total_amount"])
         for item in json.loads(row["items_json"]):
             d_name = item.get("name", "")
+            d_id = item.get("dish_id", "")
             if d_name:
-                dish_counts[d_name] = dish_counts.get(d_name, 0) + int(item.get("quantity", 1))
+                d_label = f"{d_name} ({d_id})" if d_id else d_name
+                dish_counts[d_label] = dish_counts.get(d_label, 0) + int(item.get("quantity", 1))
 
     top_rests = [k for k, _ in sorted(rest_counts.items(), key=lambda x: -x[1])[:3]]
     top_dishes = [k for k, _ in sorted(dish_counts.items(), key=lambda x: -x[1])[:3]]
@@ -772,17 +905,88 @@ def get_ist_meal_context() -> dict[str, str]:
     }
 
 
+def _wmo_weather_text(code: Optional[int]) -> str:
+    if code is None:
+        return "Clear"
+    if code == 0:
+        return "Clear"
+    if code in {1, 2}:
+        return "Partly Cloudy"
+    if code == 3:
+        return "Cloudy"
+    if code in {45, 48}:
+        return "Foggy"
+    if code in {51, 53, 55, 56, 57}:
+        return "Drizzle"
+    if code in {61, 63, 65, 66, 67, 80, 81, 82}:
+        return "Rainy"
+    if code in {95, 96, 99}:
+        return "Thunderstorm"
+    return "Clear"
+
+
+def _get_city_weather(city: str) -> dict[str, Any]:
+    """Fetch live weather from Open-Meteo with 15-min cache and 2s timeout."""
+    city_clean = (city or "Bengaluru").strip()
+    key = city_clean.lower()
+    now = time.monotonic()
+    cached = _WEATHER_CACHE.get(key)
+    if cached and now < cached[0]:
+        return cached[1]
+
+    lat, lng = CITY_CENTERS.get(key, CITY_CENTERS["bengaluru"])
+    fallback = {"temp_c": None, "condition": "Clear", "is_rainy": False, "weather_label": f"IST Only • {city_clean}"}
+    try:
+        resp = httpx.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={"latitude": lat, "longitude": lng, "current": "temperature_2m,weather_code"},
+            timeout=2.0,
+        )
+        if resp.status_code == 200:
+            cur = resp.json().get("current") or {}
+            temp_c = cur.get("temperature_2m")
+            w_code = cur.get("weather_code")
+            cond = _wmo_weather_text(w_code)
+            is_rainy = cond in {"Drizzle", "Rainy", "Thunderstorm"}
+            temp_str = f"{round(float(temp_c))}°C " if temp_c is not None else ""
+            data = {
+                "temp_c": float(temp_c) if temp_c is not None else None,
+                "condition": cond,
+                "is_rainy": is_rainy,
+                "weather_label": f"{temp_str}{cond} • {city_clean}",
+            }
+            _WEATHER_CACHE[key] = (now + _WEATHER_CACHE_TTL_SECONDS, data)
+            return data
+    except Exception:
+        pass
+
+    _WEATHER_CACHE[key] = (now + 120.0, fallback)
+    return fallback
+
+
 def get_suggestions(conn: sqlite3.Connection, user: dict[str, Any], limit: int = 6) -> dict[str, Any]:
-    """Return time-of-day contextual food suggestions tailored to user city, diet, and allergens."""
+    """Return time-of-day and weather-contextual food suggestions tailored to user city, diet, and allergens."""
     ctx = get_ist_meal_context()
     slot = ctx["meal_slot"]
-    cuisine_hints = {
+    weather = _get_city_weather(user["city"])
+    base_hints = {
         "breakfast": ["South Indian", "Cafe", "Healthy"],
         "lunch": ["North Indian", "South Indian", "Biryani", "Healthy"],
         "evening_snacks": ["Street Food", "Cafe", "Desserts", "Fast Food"],
         "dinner": ["North Indian", "Biryani", "Chinese", "Seafood", "Desserts"],
         "late_night": ["Fast Food", "Biryani", "Desserts", "Chinese"],
     }.get(slot, [])
+
+    temp_c = weather["temp_c"]
+    if weather["is_rainy"] or (temp_c is not None and temp_c < 20.0):
+        cuisine_hints = ["Cafe", "Street Food", "Chinese", "North Indian"] + base_hints
+        vibe = f"{ctx['vibe']} (Warm comfort picks for {weather['condition'].lower()} weather)"
+    elif temp_c is not None and temp_c > 32.0:
+        cuisine_hints = ["Desserts", "Cafe", "Healthy", "South Indian"] + base_hints
+        vibe = f"{ctx['vibe']} (Refreshing picks for {round(temp_c)}°C weather)"
+    else:
+        cuisine_hints = base_hints
+        vibe = ctx["vibe"]
 
     restaurants = list_restaurants(conn, user, city=user["city"], only_open=True)
     preferred = [r for r in restaurants if any(h.lower() in r["cuisine"].lower() for h in cuisine_hints)]
@@ -809,7 +1013,8 @@ def get_suggestions(conn: sqlite3.Connection, user: dict[str, Any], limit: int =
         "diet": user["diet"],
         "meal_slot": ctx["meal_slot"],
         "ist_time": ctx["ist_time"],
-        "vibe": ctx["vibe"],
+        "weather_label": weather["weather_label"],
+        "vibe": vibe,
         "preference_summary": get_user_preference_summary(conn, user["id"]),
         "suggestions": suggestions,
     }
