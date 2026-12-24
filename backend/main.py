@@ -139,8 +139,17 @@ class OrderPlaceRequest(BaseModel):
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, Any]:
+    with db_session() as conn:
+        restaurants_seeded = int(conn.execute("SELECT COUNT(*) FROM restaurants").fetchone()[0])
+        dishes_seeded = int(conn.execute("SELECT COUNT(*) FROM dishes").fetchone()[0])
+    return {
+        "status": "ok",
+        "restaurants_seeded": restaurants_seeded,
+        "dishes_seeded": dishes_seeded,
+        "mcp_endpoint": "/mcp",
+        "eval_token_endpoint": "/api/eval/token",
+    }
 
 
 @app.post("/api/auth/signup")
