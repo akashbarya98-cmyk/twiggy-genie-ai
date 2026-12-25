@@ -47,6 +47,47 @@ def sanitize_description(text: Optional[str]) -> str:
     return cleaned
 
 
+sanitize_text = sanitize_description
+
+_CITY_ALIASES: dict[str, str] = {
+    "bengaluru": "Bengaluru",
+    "bangalore": "Bengaluru",
+    "mumbai": "Mumbai",
+    "bombay": "Mumbai",
+    "delhi": "Delhi",
+    "new delhi": "Delhi",
+    "hyderabad": "Hyderabad",
+    "chennai": "Chennai",
+    "madras": "Chennai",
+    "pune": "Pune",
+    "poona": "Pune",
+}
+
+
+def normalize_city(city: Optional[str], default: str = "Bengaluru") -> str:
+    """Normalize city names and common aliases (e.g. Bangalore -> Bengaluru)."""
+    raw = (city or "").strip()
+    if not raw:
+        return default
+    return _CITY_ALIASES.get(raw.lower(), raw)
+
+
+def normalize_diet(diet: Optional[str], default: str = "nonveg") -> str:
+    """Normalize diet strings (e.g. 'non-veg', 'Non-Veg', 'egg') to canonical values."""
+    raw = (diet or "").strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+    if not raw:
+        return default
+    if raw in {"veg", "vegetarian"}:
+        return "veg"
+    if raw == "jain":
+        return "jain"
+    if raw in {"egg", "eggetarian"}:
+        return "eggetarian"
+    if raw in {"nonveg", "nonvegetarian"}:
+        return "nonveg"
+    return raw
+
+
 def validate_diet(
     user_diet: str,
     dish_veg_type: str,

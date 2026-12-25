@@ -85,10 +85,10 @@ class SignupRequest(BaseModel):
     email: str
     password: str = Field(min_length=4)
     name: str
-    diet: DietType = "nonveg"
-    allergens: list[str] = Field(default_factory=list)
+    diet: str = "nonveg"
+    allergens: Optional[list[str]] = None
     city: str = "Bengaluru"
-    budget: float = Field(default=500.0, gt=0)
+    budget: Optional[float] = Field(default=500.0, gt=0)
     address: str = ""
     lat: Optional[float] = None
     lng: Optional[float] = None
@@ -98,7 +98,7 @@ class ProfileUpdateRequest(BaseModel):
     name: Optional[str] = None
     address: Optional[str] = None
     city: Optional[str] = None
-    diet: Optional[DietType] = None
+    diet: Optional[str] = None
     allergens: Optional[list[str]] = None
     budget: Optional[float] = Field(default=None, gt=0)
 
@@ -109,22 +109,12 @@ class LoginRequest(BaseModel):
 
 
 class EvalTokenRequest(BaseModel):
-    diet: DietType = "nonveg"
-    allergens: list[str] = Field(default_factory=list)
+    diet: str = "nonveg"
+    allergens: Optional[list[str]] = None
     city: str = "Bengaluru"
-    budget: float = Field(default=500.0, gt=0)
-    address: str = ""
+    budget: Optional[float] = Field(default=500.0, gt=0)
     lat: Optional[float] = None
     lng: Optional[float] = None
-
-
-class ProfileUpdateRequest(BaseModel):
-    name: Optional[str] = None
-    address: Optional[str] = None
-    city: Optional[str] = None
-    diet: Optional[DietType] = None
-    allergens: Optional[list[str]] = None
-    budget: Optional[float] = Field(default=None, gt=0)
 
 
 class CartAddRequest(BaseModel):
@@ -161,9 +151,9 @@ def auth_signup(payload: SignupRequest) -> dict[str, Any]:
             password=payload.password,
             name=payload.name,
             diet=payload.diet,
-            allergens=payload.allergens,
+            allergens=payload.allergens or [],
             city=payload.city,
-            budget=payload.budget,
+            budget=payload.budget if payload.budget is not None else 500.0,
             address=payload.address,
             lat=payload.lat,
             lng=payload.lng,
@@ -205,9 +195,9 @@ def eval_token(payload: EvalTokenRequest) -> dict[str, str]:
         return services.create_eval_token(
             conn=conn,
             diet=payload.diet,
-            allergens=payload.allergens,
+            allergens=payload.allergens or [],
             city=payload.city,
-            budget=payload.budget,
+            budget=payload.budget if payload.budget is not None else 500.0,
             lat=payload.lat,
             lng=payload.lng,
         )

@@ -19,7 +19,10 @@ from guardrails import (
     CITY_CENTERS,
     calculate_eta_minutes,
     check_dish_safety,
+    normalize_city,
+    normalize_diet,
     sanitize_description,
+    sanitize_text,
     validate_restaurant_open,
 )
 
@@ -111,10 +114,10 @@ def signup_user(
             email.lower().strip(),
             name.strip(),
             _hash_password(password),
-            diet.strip().lower(),
+            normalize_diet(diet),
             json.dumps(allergens or []),
-            city.strip(),
-            float(budget),
+            normalize_city(city),
+            float(budget if budget is not None else 500.0),
             address.strip(),
             lat,
             lng,
@@ -139,8 +142,8 @@ def update_user_profile(
     """Update the authenticated user's profile fields and return the updated profile."""
     new_name = name.strip() if name is not None and name.strip() else user["name"]
     new_address = address.strip() if address is not None else user.get("address", "")
-    new_city = city.strip() if city is not None and city.strip() else user["city"]
-    new_diet = diet.strip().lower() if diet is not None else user["diet"]
+    new_city = normalize_city(city, default=user["city"]) if city is not None and city.strip() else user["city"]
+    new_diet = normalize_diet(diet, default=user["diet"]) if diet is not None else user["diet"]
     new_allergens = allergens if allergens is not None else user["allergens"]
     new_budget = float(budget) if budget is not None else float(user["budget"])
 
@@ -209,10 +212,10 @@ def create_eval_token(
             email,
             user_id,
             _hash_password(secrets.token_hex(16)),
-            diet.strip().lower(),
+            normalize_diet(diet),
             json.dumps(allergens or []),
-            city.strip(),
-            float(budget),
+            normalize_city(city),
+            float(budget if budget is not None else 500.0),
             lat,
             lng,
             now,
@@ -258,7 +261,7 @@ def _format_dish(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "restaurant_id": row["restaurant_id"],
-        "name": row["name"],
+        "name": sanitize_text(row["name"]),
         "veg_type": row["veg_type"],
         "jain_friendly": bool(row["jain_friendly"]),
         "spice_level": int(row["spice_level"]),
@@ -287,7 +290,7 @@ def list_restaurants(
 
     if city:
         sql += " AND LOWER(city) = LOWER(?)"
-        params.append(city.strip())
+        params.append(normalize_city(city))
     if cuisine:
         sql += " AND LOWER(cuisine) LIKE LOWER(?)"
         params.append(f"%{cuisine.strip()}%")
