@@ -2,6 +2,14 @@
 
 Twiggy Genie is a full-stack AI food-delivery platform built with **FastAPI**, **SQLite**, **Streamable HTTP MCP**, **Gemini / Groq LLM fallback**, and a **React + Vite + Tailwind CSS** web app.
 
+## Live Deployment & Quick Links
+
+- **Live Genie Web App (Vercel):** https://twiggy-genie-ai-jade.vercel.app
+- **Live Backend API (Render):** https://twiggy-genie-ai-5xr7.onrender.com
+- **Live Streamable HTTP MCP Server:** https://twiggy-genie-ai-5xr7.onrender.com/mcp
+- **Health Check:** https://twiggy-genie-ai-5xr7.onrender.com/health
+- **Eval Token Endpoint:** `POST https://twiggy-genie-ai-5xr7.onrender.com/api/eval/token`
+
 ---
 
 ## Feature Checklist
@@ -56,36 +64,38 @@ python evals/run_evals.py --limit 25
 
 ## How to Get a Test Token
 
-**PowerShell:**
+**PowerShell (Live Render):**
 ```powershell
-$res = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/eval/token" `
+$res = Invoke-RestMethod -Method Post -Uri "https://twiggy-genie-ai-5xr7.onrender.com/api/eval/token" `
   -ContentType "application/json" `
   -Body '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 $res.token
 ```
 
-**curl:**
+**curl (Live Render):**
 ```bash
-curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+curl -s -X POST https://twiggy-genie-ai-5xr7.onrender.com/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
 
+*(For local testing, replace `https://twiggy-genie-ai-5xr7.onrender.com` with `http://127.0.0.1:8000`.)*
+
 ---
 
-## How to Connect an MCP Client
+## How to Connect with MCP Inspector / External Clients
 
-Connect **MCP Inspector**, **Cursor**, or **Claude Desktop** to `<base_url>/mcp` (e.g. `http://127.0.0.1:8000/mcp`) using Streamable HTTP transport with header:
-```
-Authorization: Bearer <your_token>
-```
+Verified live on **MCP Inspector** with all 8 tools. Connect **MCP Inspector**, **Cursor**, or **Claude Desktop** to:
+- **URL:** `https://twiggy-genie-ai-5xr7.onrender.com/mcp`
+- **Transport:** `Streamable HTTP`
+- **Header:** `Authorization: Bearer <your_token>` (minted via `POST https://twiggy-genie-ai-5xr7.onrender.com/api/eval/token`)
 
 Example `.cursor/mcp.json` / client config:
 ```json
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "http://127.0.0.1:8000/mcp",
+      "url": "https://twiggy-genie-ai-5xr7.onrender.com/mcp",
       "headers": {
         "Authorization": "Bearer <your_token>"
       }
@@ -136,7 +146,27 @@ Example `.cursor/mcp.json` / client config:
 
 ---
 
-## Deployment (Render + Vercel)
+## Deployment (Render + Vercel) & Live Links
+
+- **Live Frontend (Vercel):** https://twiggy-genie-ai-jade.vercel.app
+- **Live Backend & MCP (Render):** https://twiggy-genie-ai-5xr7.onrender.com (`https://twiggy-genie-ai-5xr7.onrender.com/mcp`)
 
 1. **Backend on Render:** Deploy using [Dockerfile](file:///d:/Accio%20Ai/Dockerfile) and [render.yaml](file:///d:/Accio%20Ai/render.yaml). Set `GEMINI_API_KEY` and `GROQ_API_KEY` in the Render dashboard (see [backend/.env.example](file:///d:/Accio%20Ai/backend/.env.example)).
-2. **Frontend on Vercel:** Deploy `frontend/` (uses [frontend/vercel.json](file:///d:/Accio%20Ai/frontend/vercel.json) for SPA rewrites) and set `VITE_API_BASE_URL` to your Render backend URL.
+2. **Frontend on Vercel:** Deploy `frontend/` (uses [frontend/vercel.json](file:///d:/Accio%20Ai/frontend/vercel.json) for SPA rewrites) and set `VITE_API_BASE_URL` to `https://twiggy-genie-ai-5xr7.onrender.com`.
+
+---
+
+## Seeded Demo Test Logins
+
+| Diet Profile | Email | Password | City | Allergens | Budget |
+| --- | --- | --- | --- | --- | --- |
+| Veg | `veg@twiggy.demo` | `demo1234` | Bengaluru | `peanut` | ₹500 |
+| Jain | `jain@twiggy.demo` | `demo1234` | Mumbai | *(none)* | ₹600 |
+| Non-Veg | `nonveg@twiggy.demo` | `demo1234` | Chennai | `shellfish` | ₹800 |
+
+---
+
+## AI Usage Log
+
+- **Runtime LLMs:** `google-genai` (`gemini-3.8-flash` / `gemini-3.5-flash-lite`) with automatic fallback to `groq` (`openai/gpt-oss-120b` / `openai/gpt-oss-20b`), protected by a circuit breaker and 30s request timeouts.
+- **Development & Verification:** AI coding assistance was used to scaffold the FastAPI/React architecture, author the 15 hidden-trap security tests (`backend/test_guardrails.py`), and iterate on the 40-intent M6 eval suite (`evals/run_evals.py`). All code-level guardrails, SQLite schema, and eval metrics were verified locally via automated tests.
