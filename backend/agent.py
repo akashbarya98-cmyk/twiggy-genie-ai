@@ -294,7 +294,7 @@ def _call_llm_step(
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
         if not api_key or api_key == "your_gemini_api_key_here":
             raise RuntimeError("GEMINI_API_KEY is not configured")
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key, http_options=genai_types.HttpOptions(timeout=30000))
         contents: list[genai_types.Content] = []
         for m in messages:
             role = "model" if m["role"] == "assistant" else "user"
@@ -356,7 +356,7 @@ def _call_llm_step(
         api_key = os.getenv("GROQ_API_KEY", "").strip()
         if not api_key or api_key == "your_groq_api_key_here":
             raise RuntimeError("GROQ_API_KEY is not configured")
-        client = Groq(api_key=api_key)
+        client = Groq(api_key=api_key, timeout=30.0)
         groq_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for m in messages:
             if m.get("tool_calls_raw"):
@@ -432,10 +432,19 @@ def _call_with_fallback(
         except Exception as exc:
             err_str = str(exc)
             err_msg = f"{provider}/{model}: {err_str}"
-            if any(k in err_str for k in ("404", "429", "NOT_FOUND", "RESOURCE_EXHAUSTED", "rate_limit_exceeded")):
+            if "404" in err_str or "NOT_FOUND" in err_str:
                 _MODEL_UNAVAILABLE_UNTIL[(provider, model)] = time.monotonic() + _MODEL_COOLDOWN_SECONDS
                 print(
                     f"[Twiggy Genie Circuit Breaker] Caching {provider}/{model} unavailable for 5m: {err_str[:220]}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif "413" not in err_str and any(
+                k in err_str for k in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")
+            ):
+                _MODEL_UNAVAILABLE_UNTIL[(provider, model)] = time.monotonic() + 20.0
+                print(
+                    f"[Twiggy Genie Circuit Breaker] Cooling down {provider}/{model} for 20s: {err_str[:220]}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -478,7 +487,10 @@ def _execute_tool(
     ctx_tok = mcp_server.current_mcp_user.set(user)
     active_order: Optional[dict[str, Any]] = None
     try:
-        result = TOOL_MAP[name]["fn"](**args)
+        call_args = dict(args)
+        if name == "search_restaurants":
+            call_args["limit"] = min(int(call_args.get("limit") or 5), 5)
+        result = TOOL_MAP[name]["fn"](**call_args)
         if name == "preview_order" and isinstance(result, dict) and result.get("confirmation_id"):
             preview_called_this_turn = True
             pending_confirmation_id = result["confirmation_id"]
